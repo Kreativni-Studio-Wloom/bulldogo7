@@ -1,10 +1,14 @@
 // Packages functionality
 let selectedPlan = null;
+let gopay = null;
 
 // Initialize page
 document.addEventListener('DOMContentLoaded', function() {
     initializePackages();
     initializeAuthState();
+    initializeGoPay();
+    // Zpracovat návrat z platební brány, pokud existuje payment parametr
+    handlePaymentReturn();
     // Po načtení stránky vyčkej na Firebase a načti stav balíčku
     (function waitAndLoadPlan(){
         if (window.firebaseAuth && window.firebaseDb) {
@@ -14,6 +18,55 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     })();
 });
+
+/**
+ * Inicializuje GoPay integraci
+ */
+function initializeGoPay() {
+    // Konfigurace GoPay - upravte podle vašeho prostředí
+    const gopayConfig = {
+        sandbox: true, // Nastavte na false pro produkci
+        backendUrl: '/api/gopay/create-payment', // Backend endpoint pro vytvoření platby
+        statusUrl: '/api/gopay/payment-status', // Backend endpoint pro dotaz na stav
+        returnUrl: window.location.origin + '/packages.html?payment=return',
+        notificationUrl: window.location.origin + '/api/gopay/notification',
+        lang: 'CS'
+    };
+
+    try {
+        gopay = new GoPayIntegration(gopayConfig);
+        console.log('✅ GoPay integrace inicializována');
+    } catch (error) {
+        console.error('❌ Chyba při inicializaci GoPay:', error);
+    }
+}
+
+/**
+ * Zpracuje návrat z platební brány
+ */
+async function handlePaymentReturn() {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('payment') === 'return' && gopay) {
+        try {
+            const paymentStatus = await gopay.handleReturn();
+            if (paymentStatus) {
+                const result = gopay.processPaymentStatus(paymentStatus);
+                if (result.success) {
+                    // Platba byla úspěšná - aktivovat balíček
+                    await activatePlanFromPayment(paymentStatus);
+                    showSuccess();
+                } else {
+                    // Platba selhala
+                    showMessage(result.message, 'error');
+                    hidePayment();
+                }
+            }
+        } catch (error) {
+            console.error('❌ Chyba při zpracování návratu z platební brány:', error);
+            showMessage('Nepodařilo se zpracovat výsledek platby.', 'error');
+        }
+    }
+}
 
 function initializePackages() {
     console.log('🚀 Initializing packages');
@@ -90,18 +143,203 @@ function updatePaymentSummary() {
     }
 }
 
-function processPayment() {
+async function processPayment() {
+    if (!selectedPlan) {
+        showMessage('Prosím vyberte balíček', 'error');
+        return;
+    }
+
+    // Ověřit, že je uživatel přihlášen
+    const user = window.firebaseAuth && window.firebaseAuth.currentUser;
+    if (!user) {
+        showAuthModal('login');
+        showMessage('Pro dokončení platby se prosím přihlaste', 'error');
+        return;
+    }
+
+    // Ověřit, že je GoPay inicializováno
+    if (!gopay) {
+        showMessage('Platební brána není k dispozici. Zkuste to prosím znovu.', 'error');
+        return;
+    }
+
     // Show loading state
     const payButton = document.querySelector('.payment-actions .btn-primary');
     const originalText = payButton.innerHTML;
     payButton.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Zpracovávám...';
     payButton.disabled = true;
+
+    try {
+        // Získat vybranou platební metodu
+        const paymentMethod = document.querySelector('input[name="payment"]:checked')?.value || 'card';
+        
+        // Převést cenu na haléře (GoPay očekává částku v haléřích)
+        const amountInHellers = selectedPlan.price * 100;
+        
+        // Generovat unikátní číslo objednávky
+        const orderNumber = `PKG-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        
+        // Vytvořit platbu
+        const paymentData = {
+            amount: amountInHellers,
+            currency: 'CZK',
+            order_number: orderNumber,
+            plan: selectedPlan.plan,
+            order_description: `Balíček ${selectedPlan.plan === 'hobby' ? 'Hobby uživatel' : 'Firma'}`,
+            email: user.email
+        };
+
+        console.log('💳 Vytvářím platbu:', paymentData);
+        
+        const createResult = await gopay.createPayment(paymentData);
+        
+        if (!createResult.gw_url) {
+            throw new Error('Nepodařilo se získat URL platební brány');
+        }
+
+        console.log('✅ Platba vytvořena, otevírám platební bránu:', createResult);
+
+        // Uložit payment ID pro pozdější použití
+        if (createResult.id) {
+            sessionStorage.setItem('gopay_payment_id', createResult.id);
+            sessionStorage.setItem('gopay_order_number', orderNumber);
+            sessionStorage.setItem('gopay_plan', selectedPlan.plan);
+        }
+
+        // Otevřít inline platební bránu
+        await gopay.openInlineGateway(createResult.gw_url, async (paymentStatus, checkoutResult, error) => {
+            payButton.innerHTML = originalText;
+            payButton.disabled = false;
+
+            if (error) {
+                console.error('❌ Chyba při platbě:', error);
+                showMessage('Nastala chyba při zpracování platby. Zkuste to prosím znovu.', 'error');
+                return;
+            }
+
+            if (paymentStatus) {
+                const result = gopay.processPaymentStatus(paymentStatus);
+                
+                if (result.success) {
+                    // Platba byla úspěšná
+                    await activatePlanFromPayment(paymentStatus);
+                    showSuccess();
+                } else {
+                    // Platba selhala nebo čeká na výsledek
+                    if (paymentStatus.state === 'PAYMENT_METHOD_CHOSEN') {
+                        showMessage('Platba je v procesu. Budete informováni, jakmile bude dokončena.', 'info');
+                        // Uložit informaci, že platba čeká
+                        sessionStorage.setItem('gopay_pending', 'true');
+                    } else {
+                        showMessage(result.message, 'error');
+                        hidePayment();
+                    }
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error('❌ Chyba při zpracování platby:', error);
+        payButton.innerHTML = originalText;
+        payButton.disabled = false;
+        showMessage(error.message || 'Nastala chyba při vytváření platby. Zkuste to prosím znovu.', 'error');
+    }
+}
+
+/**
+ * Aktivuje balíček po úspěšné platbě
+ */
+async function activatePlanFromPayment(paymentStatus) {
+    try {
+        const user = window.firebaseAuth && window.firebaseAuth.currentUser;
+        if (!user || !window.firebaseDb) {
+            throw new Error('Uživatel není přihlášen nebo databáze není k dispozici');
+        }
+
+        // Získat plán z sessionStorage nebo z paymentStatus
+        const plan = sessionStorage.getItem('gopay_plan') || selectedPlan?.plan;
+        if (!plan) {
+            throw new Error('Nelze určit typ balíčku');
+        }
+
+        const { setDoc, doc } = await import('https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js');
+        const now = new Date();
+        const durationDays = 30; // měsíční předplatné
+        const periodEnd = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+        
+        // Uložit informace o platbě
+        const paymentData = {
+            plan: plan,
+            planUpdatedAt: now,
+            planPeriodStart: now,
+            planPeriodEnd: periodEnd,
+            planDurationDays: durationDays,
+            planCancelAt: null,
+            // Uložit informace o platbě
+            lastPayment: {
+                paymentId: paymentStatus.id || sessionStorage.getItem('gopay_payment_id'),
+                orderNumber: paymentStatus.order_number || sessionStorage.getItem('gopay_order_number'),
+                amount: paymentStatus.amount,
+                currency: paymentStatus.currency,
+                state: paymentStatus.state,
+                paidAt: paymentStatus.state === 'PAID' ? now : null
+            }
+        };
+
+        console.log('💾 Ukládám aktivovaný balíček do databáze:', paymentData);
+        
+        await setDoc(
+            doc(window.firebaseDb, 'users', user.uid, 'profile', 'profile'),
+            paymentData,
+            { merge: true }
+        );
+        
+        console.log('✅ Balíček úspěšně aktivován');
+        
+        // Vyčistit sessionStorage
+        sessionStorage.removeItem('gopay_payment_id');
+        sessionStorage.removeItem('gopay_order_number');
+        sessionStorage.removeItem('gopay_plan');
+        sessionStorage.removeItem('gopay_pending');
+        
+        // Volitelně synchronizovat do localStorage pro cache
+        try {
+            localStorage.setItem('bdg_plan', plan);
+        } catch (_) {}
+        
+    } catch (error) {
+        console.error('❌ Chyba při aktivaci balíčku:', error);
+        throw error;
+    }
+}
+
+/**
+ * Zobrazí zprávu uživateli
+ */
+function showMessage(message, type = 'info') {
+    // Jednoduchá implementace - můžete použít vlastní toast/notification systém
+    const messageDiv = document.createElement('div');
+    messageDiv.className = `payment-message payment-message-${type}`;
+    messageDiv.textContent = message;
+    messageDiv.style.cssText = `
+        position: fixed;
+        top: 20px;
+        right: 20px;
+        padding: 15px 20px;
+        background: ${type === 'error' ? '#f44336' : type === 'success' ? '#4caf50' : '#2196f3'};
+        color: white;
+        border-radius: 4px;
+        z-index: 10000;
+        box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+    `;
     
-    // Simulate payment processing
+    document.body.appendChild(messageDiv);
+    
     setTimeout(() => {
-        // Simulate successful payment
-        showSuccess();
-    }, 2000);
+        messageDiv.style.opacity = '0';
+        messageDiv.style.transition = 'opacity 0.3s';
+        setTimeout(() => messageDiv.remove(), 300);
+    }, 5000);
 }
 
 async function showSuccess() {
